@@ -71,6 +71,11 @@ which the capture-aware gap only recounts unmapped selections into a device
 miss counter; the runner zeroes/reads the counter around each replay
 (``pre_step_optimistic``/``post_step_verdict``) and re-runs dirty steps on
 the piecewise artifact, whose gaps stream the misses (same-step rerun, exact).
+``SLUICE_OF_GUARD`` (default ON under optimistic-full; ``0`` disables) arms a
+dirty-rate guard on top: a rolling verdict window trips a cooldown during
+which the runner dispatches the plain piecewise path instead, with periodic
+probes and exponential backoff — the guard changes only WHICH exact path a
+step runs, never its output. Knobs: ``SLUICE_OF_GUARD_*`` (see ``__init__``).
 """
 
 import atexit
@@ -78,7 +83,7 @@ import itertools
 import json
 import os
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Generator
 from dataclasses import dataclass, field
 
@@ -438,6 +443,70 @@ class ExpertStreamOffloader(BaseOffloader):
         self._miss_vec: torch.Tensor | None = None
         self._of_cap_logged: set = set()
         self._of_dbg_gaps = 0
+        # GUARD (SLUICE_OF_GUARD, default ON under optimistic-full; "0"
+        # disables): each dirty step costs T_full+T_pw, so below ~78% clean
+        # rate optimistic dispatch LOSES to plain piecewise. The guard trips
+        # a cooldown off the rolling dirty-verdict rate and probes its way
+        # back — changing only WHICH exact path a step dispatches (both are
+        # exact), never the output. State machine, advanced by
+        # _ofg_on_verdict (per verdict) and of_dispatch_ok (per considered
+        # step):
+        #   ACTIVE   optimistic allowed; verdicts fill a rolling window
+        #            (SLUICE_OF_GUARD_WINDOW=64); >= _MIN_SAMPLES=32 samples
+        #            with dirty_rate > _TRIP_RATE=0.20 -> COOLDOWN (a trip).
+        #   COOLDOWN of_dispatch_ok() False for the next <cooldown> FULL-
+        #            eligible steps (starts at _COOLDOWN=256; x2 per failed
+        #            probe, capped at _COOLDOWN_MAX=4096; a fresh trip from
+        #            ACTIVE resets to 256); expiry enters PROBE.
+        #   PROBE    optimistic allowed for _PROBE_STEPS=16 verdicts; probe
+        #            dirty_rate <= _PROBE_RATE=0.10 -> ACTIVE (window
+        #            cleared), else back to COOLDOWN (backoff x2).
+        self._of_guard = (
+            self.optimistic_full
+            and os.environ.get("SLUICE_OF_GUARD", "1") != "0"
+        )
+        self._ofg_window_n = int(
+            os.environ.get("SLUICE_OF_GUARD_WINDOW", "64")
+        )
+        self._ofg_min_samples = int(
+            os.environ.get("SLUICE_OF_GUARD_MIN_SAMPLES", "32")
+        )
+        self._ofg_trip_rate = float(
+            os.environ.get("SLUICE_OF_GUARD_TRIP_RATE", "0.20")
+        )
+        self._ofg_cooldown0 = int(
+            os.environ.get("SLUICE_OF_GUARD_COOLDOWN", "256")
+        )
+        self._ofg_cooldown_max = int(
+            os.environ.get("SLUICE_OF_GUARD_COOLDOWN_MAX", "4096")
+        )
+        self._ofg_probe_steps = int(
+            os.environ.get("SLUICE_OF_GUARD_PROBE_STEPS", "16")
+        )
+        self._ofg_probe_rate = float(
+            os.environ.get("SLUICE_OF_GUARD_PROBE_RATE", "0.10")
+        )
+        self._ofg_window: deque = deque(maxlen=self._ofg_window_n)
+        self._ofg_state = "ACTIVE"  # ACTIVE | COOLDOWN | PROBE
+        self._ofg_cooldown_len = self._ofg_cooldown0
+        self._ofg_cooldown_left = 0
+        self._ofg_probe_left = 0
+        self._ofg_probe_dirty = 0
+        self._ofg_trips = 0
+        self._ofg_probes = 0
+        if self.optimistic_full:
+            logger.warning(
+                "Sluice: OF guard %s — window=%d min_samples=%d "
+                "trip_rate=%.2f cooldown=%d..%d probe=%d@<=%.2f",
+                "ON" if self._of_guard else "OFF (SLUICE_OF_GUARD=0)",
+                self._ofg_window_n,
+                self._ofg_min_samples,
+                self._ofg_trip_rate,
+                self._ofg_cooldown0,
+                self._ofg_cooldown_max,
+                self._ofg_probe_steps,
+                self._ofg_probe_rate,
+            )
         if self.optimistic_full:
             # Short runs never reach the periodic print; the atexit dump is
             # the engagement evidence gates grep for.
@@ -2711,16 +2780,104 @@ class ExpertStreamOffloader(BaseOffloader):
                 )
         else:
             self._of_stats[1] += 1
+        if self._of_guard:
+            self._ofg_on_verdict(dirty)
         return dirty
+
+    def of_dispatch_ok(self) -> bool:
+        """Runner pre-dispatch consult: may THIS step replay FULL-optimistic?
+
+        Cheap and sync-free — reads only host state fed by already-read
+        verdicts. False only during a guard cooldown, in which the runner
+        dispatches the plain piecewise path (the exact streamed control
+        path) instead. The cooldown countdown is driven by these calls (one
+        per FULL-eligible step), and its expiry flips the guard to PROBE —
+        the NEXT eligible step dispatches optimistically."""
+        if not self._of_guard:
+            return True
+        if self._ofg_state != "COOLDOWN":
+            return True
+        # COOLDOWN: count this skipped step down toward the next probe.
+        self._ofg_cooldown_left -= 1
+        if self._ofg_cooldown_left <= 0:
+            self._ofg_state = "PROBE"
+            self._ofg_probe_left = self._ofg_probe_steps
+            self._ofg_probe_dirty = 0
+            self._ofg_probes += 1
+        return False
+
+    def _ofg_on_verdict(self, dirty: bool) -> None:
+        """Guard state machine, advanced once per (already-read) verdict.
+
+        ACTIVE: rolling-window trip check. PROBE: score the probe burst,
+        then recover to ACTIVE or back off (cooldown x2, capped). Verdicts
+        cannot arrive during COOLDOWN when the runner consults
+        of_dispatch_ok; if one does anyway (a runner without the consult),
+        it only feeds the window."""
+        if self._ofg_state == "PROBE":
+            self._ofg_probe_left -= 1
+            if dirty:
+                self._ofg_probe_dirty += 1
+            if self._ofg_probe_left <= 0:
+                rate = self._ofg_probe_dirty / max(1, self._ofg_probe_steps)
+                if rate <= self._ofg_probe_rate:
+                    self._ofg_state = "ACTIVE"
+                    self._ofg_window.clear()
+                    logger.warning(
+                        "Sluice DIAG[ofg]: probe#%d PASS dirty=%d/%d — "
+                        "guard ACTIVE",
+                        self._ofg_probes,
+                        self._ofg_probe_dirty,
+                        self._ofg_probe_steps,
+                    )
+                else:
+                    self._ofg_cooldown_len = min(
+                        self._ofg_cooldown_len * 2, self._ofg_cooldown_max
+                    )
+                    self._ofg_state = "COOLDOWN"
+                    self._ofg_cooldown_left = self._ofg_cooldown_len
+                    logger.warning(
+                        "Sluice DIAG[ofg]: probe#%d FAIL dirty=%d/%d — "
+                        "cooldown %d steps",
+                        self._ofg_probes,
+                        self._ofg_probe_dirty,
+                        self._ofg_probe_steps,
+                        self._ofg_cooldown_len,
+                    )
+            return
+        self._ofg_window.append(1 if dirty else 0)
+        if self._ofg_state != "ACTIVE":
+            return
+        n = len(self._ofg_window)
+        if (
+            n >= self._ofg_min_samples
+            and sum(self._ofg_window) / n > self._ofg_trip_rate
+        ):
+            self._ofg_trips += 1
+            self._ofg_state = "COOLDOWN"
+            self._ofg_cooldown_len = self._ofg_cooldown0
+            self._ofg_cooldown_left = self._ofg_cooldown_len
+            logger.warning(
+                "Sluice DIAG[ofg]: trip#%d dirty_rate=%.2f over %d — "
+                "cooldown %d steps",
+                self._ofg_trips,
+                sum(self._ofg_window) / n,
+                n,
+                self._ofg_cooldown_len,
+            )
 
     def _of_log(self) -> None:
         logger.warning(
             "Sluice DIAG[of]: optimistic-full full_replays=%d "
-            "verdicts_clean=%d verdicts_dirty=%d reruns=%d",
+            "verdicts_clean=%d verdicts_dirty=%d reruns=%d guard_state=%s "
+            "trips=%d probes=%d",
             self._of_stats[0],
             self._of_stats[1],
             self._of_stats[2],
             self._of_stats[3],
+            self._ofg_state if self._of_guard else "OFF",
+            self._ofg_trips,
+            self._ofg_probes,
         )
 
     def _of_dump_final(self) -> None:

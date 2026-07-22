@@ -18,6 +18,10 @@ Env knobs:
     MODEL        model id (default deepseek-ai/DeepSeek-V2-Lite)
     EAGER        0 lifts enforce_eager (pair with SLUICE_GRAPH=1 or PIECEWISE)
     PIECEWISE    1 sets cudagraph_mode=PIECEWISE (pair with SLUICE_PIECEWISE=1)
+    FULLPW       1 upgrades to FULL_AND_PIECEWISE (needs PIECEWISE=1; pair
+                 with SLUICE_OPTIMISTIC_FULL=1)
+    INDUCTOR_PARTITION
+                 1 partitions at inductor level (the router-split config)
     MAX_BT       max_num_batched_tokens (default 1024; keep small — see below)
     MAX_SEQS     max_num_seqs (default 8)
     GPU_MEM      gpu_memory_utilization (default 0.5)
@@ -27,6 +31,21 @@ Env knobs:
 import os
 
 from vllm import LLM, SamplingParams
+
+
+def _compilation_config() -> dict:
+    """PIECEWISE=1 arm: cudagraph_mode PIECEWISE, or FULL_AND_PIECEWISE
+    under FULLPW=1 (the SLUICE_OPTIMISTIC_FULL arm). INDUCTOR_PARTITION=1
+    partitions at inductor level (the benched router-split config)."""
+    cc = {
+        "cudagraph_mode": "FULL_AND_PIECEWISE"
+        if os.environ.get("FULLPW") == "1"
+        else "PIECEWISE"
+    }
+    if os.environ.get("INDUCTOR_PARTITION") == "1":
+        cc["use_inductor_graph_partition"] = True
+    return cc
+
 
 PROMPTS = [
     "The capital of France is",
@@ -55,8 +74,20 @@ def main() -> None:
         gpu_memory_utilization=float(os.environ.get("GPU_MEM", "0.5")),
         moe_backend=os.environ.get("MOE_BACKEND", "triton"),
         **(
-            {"compilation_config": {"cudagraph_mode": "PIECEWISE"}}
+            {"compilation_config": _compilation_config()}
             if os.environ.get("PIECEWISE") == "1"
+            else {}
+        ),
+        # AC_FA_SPLITS1=1: pin FlashAttn-MLA decode splits to 1 for
+        # cudagraph-eligible batches so FULL replays are bit-equal to the
+        # piecewise artifact (the optimistic-full arm's alignment knob).
+        **(
+            {
+                "attention_config": {
+                    "flash_attn_max_num_splits_for_cuda_graph": 1
+                }
+            }
+            if os.environ.get("AC_FA_SPLITS1") == "1"
             else {}
         ),
     )

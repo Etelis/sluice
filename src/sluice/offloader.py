@@ -65,6 +65,17 @@ layer: gate + select_experts and the fused-experts GEMM are captured, with one
 thin eager gap (``vllm::sluice_stream_gap``) between them that streams the
 step's missing experts and refreshes the expert map — graphs bake POINTERS,
 the gap rewrites CONTENTS. See ``attach_router_split``.
+``SLUICE_OPTIMISTIC_FULL`` (requires router-split) additionally permits
+``FULL_AND_PIECEWISE``: uniform decode steps replay as ONE full CUDA graph in
+which the capture-aware gap only recounts unmapped selections into a device
+miss counter; the runner zeroes/reads the counter around each replay
+(``pre_step_optimistic``/``post_step_verdict``) and re-runs dirty steps on
+the piecewise artifact, whose gaps stream the misses (same-step rerun, exact).
+``SLUICE_OF_GUARD`` (default ON under optimistic-full; ``0`` disables) arms a
+dirty-rate guard on top: a rolling verdict window trips a cooldown during
+which the runner dispatches the plain piecewise path instead, with periodic
+probes and exponential backoff — the guard changes only WHICH exact path a
+step runs, never its output. Knobs: ``SLUICE_OF_GUARD_*`` (see ``__init__``).
 """
 
 import atexit
@@ -72,7 +83,7 @@ import itertools
 import json
 import os
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Generator
 from dataclasses import dataclass, field
 
@@ -386,6 +397,120 @@ class ExpertStreamOffloader(BaseOffloader):
             )
         if self.router_split:
             self._register_stream_gap_op()
+        # OPTIMISTIC-FULL: run all-hit decode steps as ONE full CUDA graph
+        # under cudagraph_mode=FULL_AND_PIECEWISE (requires router-split —
+        # the full graph records the traced split path, so the per-layer
+        # eager gaps and the piece transitions vanish from clean replays).
+        # The gap becomes capture-aware: during FULL capture it enqueues
+        # ONLY capturable device work — clamp topk_ids, count unmapped
+        # selections into a persistent device counter — so every replay
+        # re-verifies residency from the LIVE topk_ids/expert_map contents
+        # (graphs bake pointers; the recorded kernels read contents). The
+        # runner hooks (pre_step_optimistic / post_step_verdict) zero and
+        # read that counter around each FULL replay and re-run dirty steps
+        # on the piecewise artifact, whose gaps stream the misses — exact by
+        # the same same-step-rerun argument as LAZY-STEP below (same KV
+        # slots rewritten; sampling happens once, after).
+        self.optimistic_full = (
+            os.environ.get("SLUICE_OPTIMISTIC_FULL", "0") == "1"
+        )
+        if self.optimistic_full and not (self.router_split and self.piecewise):
+            raise RuntimeError(
+                "Sluice: SLUICE_OPTIMISTIC_FULL requires SLUICE_ROUTER_SPLIT=1 "
+                "and SLUICE_PIECEWISE=1 — the full graph captures the traced "
+                "split path, and dirty steps re-run on the piecewise artifact."
+            )
+        if self.optimistic_full and (self._rs_staged or self._rs_noop):
+            raise RuntimeError(
+                "Sluice: SLUICE_OPTIMISTIC_FULL is incompatible with "
+                "SLUICE_RS_STAGED (the doorbell bookkeeping desyncs across "
+                "full replays, which skip the gap's Python) and with "
+                "SLUICE_RS_NOOP (outputs are invalid by design)."
+            )
+        # Persistent device miss counter (created in attach_router_split,
+        # BEFORE any capture — allocating during capture would place it in
+        # the graph's private pool). One global counter: the verdict is
+        # step-level, not per-layer.
+        self._miss_ctr: torch.Tensor | None = None
+        self._of_dirty_pending = False  # dirty verdict issued; rerun expected
+        # DIAG[of]: [full_replays, verdicts_clean, verdicts_dirty, reruns].
+        self._of_stats = [0, 0, 0, 0]
+        # SLUICE_OF_DEBUG=1: verdict forensics — per-layer recorded miss
+        # counters, dirty-verdict dumps (counter value + per-layer split),
+        # and rerun-gap device-vs-host residency cross-checks. Diagnostic
+        # only; adds recorded kernels and eager syncs, so keep OFF for gates.
+        self._of_debug = os.environ.get("SLUICE_OF_DEBUG", "0") == "1"
+        self._miss_vec: torch.Tensor | None = None
+        self._of_cap_logged: set = set()
+        self._of_dbg_gaps = 0
+        # GUARD (SLUICE_OF_GUARD, default ON under optimistic-full; "0"
+        # disables): each dirty step costs T_full+T_pw, so below ~78% clean
+        # rate optimistic dispatch LOSES to plain piecewise. The guard trips
+        # a cooldown off the rolling dirty-verdict rate and probes its way
+        # back — changing only WHICH exact path a step dispatches (both are
+        # exact), never the output. State machine, advanced by
+        # _ofg_on_verdict (per verdict) and of_dispatch_ok (per considered
+        # step):
+        #   ACTIVE   optimistic allowed; verdicts fill a rolling window
+        #            (SLUICE_OF_GUARD_WINDOW=64); >= _MIN_SAMPLES=32 samples
+        #            with dirty_rate > _TRIP_RATE=0.20 -> COOLDOWN (a trip).
+        #   COOLDOWN of_dispatch_ok() False for the next <cooldown> FULL-
+        #            eligible steps (starts at _COOLDOWN=256; x2 per failed
+        #            probe, capped at _COOLDOWN_MAX=4096; a fresh trip from
+        #            ACTIVE resets to 256); expiry enters PROBE.
+        #   PROBE    optimistic allowed for _PROBE_STEPS=16 verdicts; probe
+        #            dirty_rate <= _PROBE_RATE=0.10 -> ACTIVE (window
+        #            cleared), else back to COOLDOWN (backoff x2).
+        self._of_guard = (
+            self.optimistic_full
+            and os.environ.get("SLUICE_OF_GUARD", "1") != "0"
+        )
+        self._ofg_window_n = int(
+            os.environ.get("SLUICE_OF_GUARD_WINDOW", "64")
+        )
+        self._ofg_min_samples = int(
+            os.environ.get("SLUICE_OF_GUARD_MIN_SAMPLES", "32")
+        )
+        self._ofg_trip_rate = float(
+            os.environ.get("SLUICE_OF_GUARD_TRIP_RATE", "0.20")
+        )
+        self._ofg_cooldown0 = int(
+            os.environ.get("SLUICE_OF_GUARD_COOLDOWN", "256")
+        )
+        self._ofg_cooldown_max = int(
+            os.environ.get("SLUICE_OF_GUARD_COOLDOWN_MAX", "4096")
+        )
+        self._ofg_probe_steps = int(
+            os.environ.get("SLUICE_OF_GUARD_PROBE_STEPS", "16")
+        )
+        self._ofg_probe_rate = float(
+            os.environ.get("SLUICE_OF_GUARD_PROBE_RATE", "0.10")
+        )
+        self._ofg_window: deque = deque(maxlen=self._ofg_window_n)
+        self._ofg_state = "ACTIVE"  # ACTIVE | COOLDOWN | PROBE
+        self._ofg_cooldown_len = self._ofg_cooldown0
+        self._ofg_cooldown_left = 0
+        self._ofg_probe_left = 0
+        self._ofg_probe_dirty = 0
+        self._ofg_trips = 0
+        self._ofg_probes = 0
+        if self.optimistic_full:
+            logger.warning(
+                "Sluice: OF guard %s — window=%d min_samples=%d "
+                "trip_rate=%.2f cooldown=%d..%d probe=%d@<=%.2f",
+                "ON" if self._of_guard else "OFF (SLUICE_OF_GUARD=0)",
+                self._ofg_window_n,
+                self._ofg_min_samples,
+                self._ofg_trip_rate,
+                self._ofg_cooldown0,
+                self._ofg_cooldown_max,
+                self._ofg_probe_steps,
+                self._ofg_probe_rate,
+            )
+        if self.optimistic_full:
+            # Short runs never reach the periodic print; the atexit dump is
+            # the engagement evidence gates grep for.
+            atexit.register(self._of_dump_final)
         # LAZY-STEP (kept negative result — measured 12-17% SLOWER than the
         # classic hook): run the whole forward OPTIMISTICALLY sync-free —
         # every decode-sized layer whose standing map is valid skips the
@@ -768,11 +893,20 @@ class ExpertStreamOffloader(BaseOffloader):
         cg = getattr(cc, "cudagraph_mode", None) if cc is not None else None
         cg_name = getattr(cg, "name", str(cg)) if cg is not None else "NONE"
         if self.piecewise and "FULL" in cg_name:
-            raise RuntimeError(
-                "Sluice: SLUICE_PIECEWISE requires PIECEWISE cudagraph (the hook "
-                f"runs eager in a graph break); got {cg_name}. FULL would try to "
-                "capture the hook's D2H sync."
-            )
+            # OPTIMISTIC-FULL relaxes this refusal for exactly
+            # FULL_AND_PIECEWISE: the full decode graphs record the traced
+            # split path with the capture-aware gap (no sync is recorded),
+            # and every step that is not a clean full replay still runs on
+            # the piecewise artifact. Plain FULL stays refused — without the
+            # piecewise graphs there is nothing exact to re-run a dirty step
+            # on.
+            if not (self.optimistic_full and cg_name == "FULL_AND_PIECEWISE"):
+                raise RuntimeError(
+                    "Sluice: SLUICE_PIECEWISE requires PIECEWISE cudagraph "
+                    f"(the hook runs eager in a graph break); got {cg_name}. "
+                    "FULL would try to capture the hook's D2H sync. "
+                    "(SLUICE_OPTIMISTIC_FULL=1 permits FULL_AND_PIECEWISE.)"
+                )
         if (
             cg is not None
             and cg_name != "NONE"
@@ -849,6 +983,42 @@ class ExpertStreamOffloader(BaseOffloader):
             self._spec_tokens = max(int(k or 0), 0)
         except (TypeError, ValueError):
             self._spec_tokens = 0
+        # OPTIMISTIC-FULL rerun safety: a dirty full replay is re-executed on
+        # the piecewise artifact — exact only when the same-step rerun is
+        # idempotent and the verdict needs no cross-rank agreement. Refuse
+        # everything outside that envelope (fail closed, like the eager
+        # guards above): multi-rank (the verdict is rank-local, so one rank
+        # rerunning collectives the others never re-enter would deadlock),
+        # speculative decode (the drafter advances state per forward), KV
+        # connectors (per-forward saves leak the stale pass), and hybrid/
+        # mamba models (recurrent state updates are not idempotent — MLA/
+        # attention KV overwrites are).
+        if self.optimistic_full:
+            ws = getattr(pc, "world_size", 1) if pc is not None else 1
+            if ws > 1:
+                raise RuntimeError(
+                    "Sluice: SLUICE_OPTIMISTIC_FULL is single-rank only — "
+                    "the miss verdict is rank-local, so a dirty rerun on one "
+                    f"rank would deadlock collectives (world_size={ws})."
+                )
+            if sc is not None:
+                raise RuntimeError(
+                    "Sluice: SLUICE_OPTIMISTIC_FULL is incompatible with "
+                    "speculative decode — the drafter advances state every "
+                    "forward, so a same-step rerun is not idempotent."
+                )
+            if getattr(cfg, "kv_transfer_config", None) is not None:
+                raise RuntimeError(
+                    "Sluice: SLUICE_OPTIMISTIC_FULL is incompatible with KV "
+                    "connectors — per-forward saves would ship the stale "
+                    "full-replay pass."
+                )
+            if mc is not None and getattr(mc, "is_hybrid", False):
+                raise RuntimeError(
+                    "Sluice: SLUICE_OPTIMISTIC_FULL is incompatible with "
+                    "hybrid/mamba models — recurrent state updates are not "
+                    "idempotent across a same-step rerun."
+                )
 
     @staticmethod
     def _infer_device(module: nn.Module) -> torch.device:
@@ -2366,7 +2536,33 @@ class ExpertStreamOffloader(BaseOffloader):
         captured fused_experts reads by pointer. SLUICE_RS_FAST_HIT skips the
         LRU bookkeeping on all-hit steps (exact — the D2H anchor stays).
         Single-wave by contract (decode-sized steps only, slots >= working
-        set); overflow is a loud error, never a wrong answer."""
+        set); overflow is a loud error, never a wrong answer.
+
+        OPTIMISTIC-FULL capture pass: when the current stream is capturing
+        (only the runner's FULL-graph capture puts this Python under an
+        active capture; piecewise piece capture happens between gaps), the
+        gap must not sync or stream — it enqueues only capturable device
+        work that recounts this layer's unmapped selections into the
+        persistent miss counter on every replay."""
+        if (
+            self.optimistic_full
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            self._of_capture_count(idx, topk_ids)
+            return
+        if self._of_dirty_pending:
+            # First eager gap after a dirty verdict: the piecewise rerun is
+            # actually executing (the DIAG[of] "reruns" evidence; the classic
+            # path below streams the misses the verdict counted).
+            self._of_stats[3] += 1
+            self._of_dirty_pending = False
+            if self._of_debug and (
+                self._of_stats[3] <= 3 or self._of_stats[3] % 100 == 0
+            ):
+                # Trace every gap of THIS rerun step: device-map read vs
+                # host-dict view, per layer.
+                self._of_dbg_gaps = len(self._rs_caches)
         cache = self._rs_caches[idx]
         self._rs_gaps += 1
         # Self-report: when rsplit covers every small batch the classic hook
@@ -2406,6 +2602,40 @@ class ExpertStreamOffloader(BaseOffloader):
             ids_list = topk_ids.to("cpu").view(-1).tolist()
         local_of = cache.local_of
         n_global = len(local_of)
+        if self._of_dbg_gaps > 0:
+            # Rerun forensics (SLUICE_OF_DEBUG): what does the SAME device
+            # buffer the recorded count kernels read say NOW, eagerly, for
+            # THIS step's ids — vs the host dicts the classic path plans on?
+            self._of_dbg_gaps -= 1
+            emap_d = cache.expert_map_buf
+            sel_ids = sorted(set(ids_list))
+            ti_t = torch.tensor(
+                sel_ids, dtype=torch.long, device=emap_d.device
+            ).clamp(0, emap_d.shape[0] - 1)
+            dev_miss = int((emap_d[ti_t] < 0).sum().item())
+            host_miss = sum(
+                1
+                for g in sel_ids
+                if 0 <= g < n_global
+                and local_of[g] >= 0
+                and local_of[g] not in cache.slot_of
+            )
+            unmapped = int((emap_d < 0).sum().item())
+            if dev_miss or host_miss or idx < 2:
+                logger.warning(
+                    "Sluice DIAG[ofdbg]: rerun-gap idx=%d dev_miss=%d "
+                    "host_miss=%d unmapped=%d emap_ptr=0x%x ti_ptr=0x%x "
+                    "ids_minmax=(%d,%d) n_ids=%d",
+                    idx,
+                    dev_miss,
+                    host_miss,
+                    unmapped,
+                    emap_d.data_ptr(),
+                    topk_ids.data_ptr(),
+                    min(ids_list),
+                    max(ids_list),
+                    len(ids_list),
+                )
         if self._rs_fast_hit and cache.map_is_standing:
             # All-hit fast path: the standing map already covers every
             # resident expert, so a step with no misses needs NO unique, NO
@@ -2465,6 +2695,196 @@ class ExpertStreamOffloader(BaseOffloader):
             changed = True
         if changed or not cache.map_is_standing:
             self._write_standing_map(cache)
+
+    # -- OPTIMISTIC-FULL (SLUICE_OPTIMISTIC_FULL) ----------------------------
+
+    def _of_capture_count(self, idx: int, topk_ids: torch.Tensor) -> None:
+        """FULL-capture body of the gap: enqueue ONLY capturable device work.
+
+        No sync, no streaming, no data-dependent Python. The recorded
+        clamp + gather + reduce + add kernels re-run on every replay against
+        the LIVE topk_ids and expert-map contents (pointers baked at capture,
+        contents fresh), accumulating this layer's unmapped selections into
+        the persistent miss counter. Single-rank only (enforced in
+        _check_config), so map < 0 means exactly "selected but not resident
+        in a slot". The clamp covers padding rows and warmup garbage —
+        out-of-range ids must not fault the gather; a padded row routed to a
+        non-resident expert can still count a spurious miss, which costs an
+        unnecessary rerun, never exactness."""
+        emap = self._rs_caches[idx].expert_map_buf
+        ctr = self._miss_ctr
+        assert emap is not None and ctr is not None
+        ti_c = topk_ids.view(-1).clamp(0, emap.shape[0] - 1).long()
+        cnt = (emap[ti_c] < 0).sum().to(torch.int32)
+        ctr.add_(cnt)
+        if self._of_debug:
+            if self._miss_vec is not None:
+                self._miss_vec[idx].add_(cnt)
+            if idx not in self._of_cap_logged:
+                self._of_cap_logged.add(idx)
+                logger.warning(
+                    "Sluice DIAG[ofdbg]: capture idx=%d emap_ptr=0x%x "
+                    "ti_ptr=0x%x ti_shape=%s emap_n=%d",
+                    idx,
+                    emap.data_ptr(),
+                    topk_ids.data_ptr(),
+                    tuple(topk_ids.shape),
+                    emap.shape[0],
+                )
+
+    def pre_step_optimistic(self) -> None:
+        """Runner pre-forward hook: arm the miss verdict for a FULL replay.
+
+        Zeroes the persistent miss counter with an async device op on the
+        current stream — ordered before the replay's recorded count kernels,
+        so post_step_verdict reads exactly this step's misses."""
+        self._of_stats[0] += 1
+        if self._miss_ctr is not None:
+            self._miss_ctr.zero_()
+        if self._of_debug and self._miss_vec is not None:
+            self._miss_vec.zero_()
+        every = self._stats_every if self._stats_every > 0 else 500
+        if self._of_stats[0] == 1 or self._of_stats[0] % every == 0:
+            self._of_log()
+
+    def post_step_verdict(self) -> bool:
+        """Runner post-forward hook: ONE host sync on the miss counter.
+
+        True == some routed selection in the FULL replay missed its slot
+        weights (the captured GEMM read an unmapped expert row, contributing
+        zero where the classic path would stream the expert in) — the runner
+        must re-run the step on the piecewise artifact, whose gaps stream
+        the misses and refresh the standing map."""
+        dirty = self._miss_ctr is not None and bool(int(self._miss_ctr.item()))
+        if dirty:
+            self._of_stats[2] += 1
+            self._of_dirty_pending = True
+            if self._of_stats[2] == 1:
+                self._of_log()
+            if self._of_debug and (
+                self._of_stats[2] <= 30 or self._of_stats[2] % 200 == 0
+            ):
+                n = int(self._miss_ctr.item())
+                nz: dict = {}
+                if self._miss_vec is not None:
+                    nz = {
+                        i: c
+                        for i, c in enumerate(self._miss_vec.tolist())
+                        if c
+                    }
+                logger.warning(
+                    "Sluice DIAG[ofdbg]: dirty#%d miss_n=%d per-layer=%s",
+                    self._of_stats[2],
+                    n,
+                    nz,
+                )
+        else:
+            self._of_stats[1] += 1
+        if self._of_guard:
+            self._ofg_on_verdict(dirty)
+        return dirty
+
+    def of_dispatch_ok(self) -> bool:
+        """Runner pre-dispatch consult: may THIS step replay FULL-optimistic?
+
+        Cheap and sync-free — reads only host state fed by already-read
+        verdicts. False only during a guard cooldown, in which the runner
+        dispatches the plain piecewise path (the exact streamed control
+        path) instead. The cooldown countdown is driven by these calls (one
+        per FULL-eligible step), and its expiry flips the guard to PROBE —
+        the NEXT eligible step dispatches optimistically."""
+        if not self._of_guard:
+            return True
+        if self._ofg_state != "COOLDOWN":
+            return True
+        # COOLDOWN: count this skipped step down toward the next probe.
+        self._ofg_cooldown_left -= 1
+        if self._ofg_cooldown_left <= 0:
+            self._ofg_state = "PROBE"
+            self._ofg_probe_left = self._ofg_probe_steps
+            self._ofg_probe_dirty = 0
+            self._ofg_probes += 1
+        return False
+
+    def _ofg_on_verdict(self, dirty: bool) -> None:
+        """Guard state machine, advanced once per (already-read) verdict.
+
+        ACTIVE: rolling-window trip check. PROBE: score the probe burst,
+        then recover to ACTIVE or back off (cooldown x2, capped). Verdicts
+        cannot arrive during COOLDOWN when the runner consults
+        of_dispatch_ok; if one does anyway (a runner without the consult),
+        it only feeds the window."""
+        if self._ofg_state == "PROBE":
+            self._ofg_probe_left -= 1
+            if dirty:
+                self._ofg_probe_dirty += 1
+            if self._ofg_probe_left <= 0:
+                rate = self._ofg_probe_dirty / max(1, self._ofg_probe_steps)
+                if rate <= self._ofg_probe_rate:
+                    self._ofg_state = "ACTIVE"
+                    self._ofg_window.clear()
+                    logger.warning(
+                        "Sluice DIAG[ofg]: probe#%d PASS dirty=%d/%d — "
+                        "guard ACTIVE",
+                        self._ofg_probes,
+                        self._ofg_probe_dirty,
+                        self._ofg_probe_steps,
+                    )
+                else:
+                    self._ofg_cooldown_len = min(
+                        self._ofg_cooldown_len * 2, self._ofg_cooldown_max
+                    )
+                    self._ofg_state = "COOLDOWN"
+                    self._ofg_cooldown_left = self._ofg_cooldown_len
+                    logger.warning(
+                        "Sluice DIAG[ofg]: probe#%d FAIL dirty=%d/%d — "
+                        "cooldown %d steps",
+                        self._ofg_probes,
+                        self._ofg_probe_dirty,
+                        self._ofg_probe_steps,
+                        self._ofg_cooldown_len,
+                    )
+            return
+        self._ofg_window.append(1 if dirty else 0)
+        if self._ofg_state != "ACTIVE":
+            return
+        n = len(self._ofg_window)
+        if (
+            n >= self._ofg_min_samples
+            and sum(self._ofg_window) / n > self._ofg_trip_rate
+        ):
+            self._ofg_trips += 1
+            self._ofg_state = "COOLDOWN"
+            self._ofg_cooldown_len = self._ofg_cooldown0
+            self._ofg_cooldown_left = self._ofg_cooldown_len
+            logger.warning(
+                "Sluice DIAG[ofg]: trip#%d dirty_rate=%.2f over %d — "
+                "cooldown %d steps",
+                self._ofg_trips,
+                sum(self._ofg_window) / n,
+                n,
+                self._ofg_cooldown_len,
+            )
+
+    def _of_log(self) -> None:
+        logger.warning(
+            "Sluice DIAG[of]: optimistic-full full_replays=%d "
+            "verdicts_clean=%d verdicts_dirty=%d reruns=%d guard_state=%s "
+            "trips=%d probes=%d",
+            self._of_stats[0],
+            self._of_stats[1],
+            self._of_stats[2],
+            self._of_stats[3],
+            self._ofg_state if self._of_guard else "OFF",
+            self._ofg_trips,
+            self._ofg_probes,
+        )
+
+    def _of_dump_final(self) -> None:
+        """atexit: final DIAG[of] totals (short runs never reach the periodic
+        print, and the engagement gates grep for the last line)."""
+        if self._of_stats[0]:
+            self._of_log()
 
     def attach_router_split(self, model: nn.Module) -> None:
         """Arm ROUTER-SPLIT: patch each supported MoE layer's
@@ -2633,6 +3053,35 @@ class ExpertStreamOffloader(BaseOffloader):
             seen_moe,
             skips or "{}",
         )
+        if self.optimistic_full:
+            # OPTIMISTIC-FULL needs EVERY streaming layer on the rsplit path:
+            # a layer left on the classic hook would run its D2H sync inside
+            # the FULL capture and fault it. static_full layers are exempt
+            # (identity map, hook skipped — capture-safe by construction).
+            unsafe = {k: v for k, v in skips.items() if k != "static-full"}
+            if unsafe:
+                raise RuntimeError(
+                    "Sluice: SLUICE_OPTIMISTIC_FULL needs every streaming "
+                    "MoE layer router-split-patched, but some kept the "
+                    f"classic hook: {unsafe}. Its D2H sync would fault the "
+                    "FULL capture."
+                )
+            if patched and self._miss_ctr is None:
+                dev = self._rs_caches[0].expert_map_buf.device
+                self._miss_ctr = torch.zeros(
+                    (), dtype=torch.int32, device=dev
+                )
+                if self._of_debug:
+                    self._miss_vec = torch.zeros(
+                        (len(self._rs_caches),), dtype=torch.int32, device=dev
+                    )
+                logger.warning(
+                    "Sluice: OPTIMISTIC-FULL armed — capture-aware gap on %d "
+                    "layers, miss counter on %s; dirty full replays re-run "
+                    "on the piecewise artifact.",
+                    patched,
+                    dev,
+                )
 
     def attach_model(self, model: nn.Module) -> None:
         """Model-handle attach point, called by the plugin after load_model.
